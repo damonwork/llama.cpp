@@ -1,0 +1,124 @@
+name: Windows x64 - RTX 5060 Ti
+
+on:
+  push:
+    branches: [moe-blackwell]
+    paths:
+      - .github/workflows/windows-blackwell.yml
+      - .github/actions/windows-setup-cuda/**
+      - scripts/windows-blackwell/**
+      - scripts/ui-assets.cmake
+      - CMakeLists.txt
+      - cmake/**
+      - common/**
+      - ggml/**
+      - include/**
+      - src/**
+      - tools/**
+      - ui/**
+      - vendor/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blackwell-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'damonwork/llama.cpp' && github.ref == 'refs/heads/moe-blackwell'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install CUDA for x64
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.5'
+          cuda_arch: x64
+      - name: Compile server, CLI and measurement tools
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          where ninja >nul 2>&1 || choco install ninja -y
+          ninja --version || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a-real ^
+            -DGGML_CPU=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=OFF ^
+            -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF ^
+            -DLLAMA_BUILD_UI=ON -DLLAMA_UI_HUGGING_FACE=OFF -DLLAMA_OPENSSL=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build --parallel 3 --target ggml-cpu ggml-cuda llama-server llama-cli llama-bench llama-perplexity
+          if errorlevel 1 exit /b 1
+          echo VC_REDIST=%VCToolsRedistDir%>>"%GITHUB_ENV%"
+      - name: Package runtime libraries and test the extracted application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'llama portable'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $apps = 'llama-server','llama-cli','llama-bench','llama-perplexity'
+          foreach ($app in $apps) { Copy-Item "build/bin/$app.exe" $out }
+          Copy-Item build/bin/*.dll $out
+          Copy-Item LICENSE $out
+          if (Test-Path licenses) { Copy-Item licenses $out -Recurse }
+          Copy-Item scripts/windows-blackwell/* $out -Recurse
+          if (!(Test-Path 'build/ui/apps/chat/dist/index.html') -and !(Test-Path 'ui/apps/chat/dist/index.html')) {
+            throw 'The embedded chat UI is missing'
+          }
+          foreach ($name in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
+            $dll = Get-ChildItem $env:CUDA_PATH -File -Filter $name -Recurse |
+              Where-Object { $_.DirectoryName -notmatch 'arm64' } | Select-Object -First 1
+            if (!$dll) { throw "Missing CUDA runtime: $name" }
+            Copy-Item $dll.FullName $out
+          }
+          foreach ($group in 'CRT','OpenMP') {
+            Copy-Item (Join-Path $env:VC_REDIST "x64\Microsoft.VC*.$group\*.dll") $out
+          }
+          $licenseDir = Join-Path $out 'Licencias-CUDA'
+          New-Item -ItemType Directory -Path $licenseDir | Out-Null
+          Get-ChildItem $env:CUDA_PATH -Recurse -File -Filter 'LICENSE*' |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $licenseDir ($_.Directory.Name + '-' + $_.Name)) }
+          foreach ($file in 'ggml-cuda.dll','ggml-cpu.dll','Iniciar.cmd','Probar.cmd','Diagnostico.cmd','Qwen.ps1') {
+            if (!(Test-Path "$out/$file")) { throw "Missing file: $file" }
+          }
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$out/Qwen.ps1",[ref]$null,[ref]$errors)
+          if ($errors) { throw ($errors | Out-String) }
+          $stamp = $env:GITHUB_SHA.Substring(0,10)
+          $zip = "llama-win-x64-rtx5060ti-$stamp.zip"
+          @("commit=$env:GITHUB_SHA", "run=$env:GITHUB_RUN_ID", "cuda=13.5", "runner=$env:ImageVersion") +
+            (Get-Content build/CMakeCache.txt | Where-Object { $_ -match '^(CMAKE_CUDA_ARCHITECTURES|GGML_|LLAMA_).+:(BOOL|STRING)=' }) |
+            Set-Content "$out/build.txt" -Encoding utf8
+          Push-Location $out
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            foreach ($app in $apps) {
+              $help = & ".\$app.exe" --help 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0) { throw "$app help failed: $help" }
+              if ($app -eq 'llama-server') {
+                foreach ($flag in '--load-mode','--moe-cache-fit','--moe-cache-mib','--lazy-mode','--cpu-moe','--spec-type') {
+                  if (!$help.Contains($flag)) { throw "Missing $flag" }
+                }
+              }
+            }
+            Get-ChildItem -File -Recurse | Where-Object Name -ne 'SHA256SUMS.txt' | Get-FileHash -Algorithm SHA256 |
+              ForEach-Object { "$($_.Hash)  $([IO.Path]::GetRelativePath($out, $_.Path))" } |
+              Set-Content SHA256SUMS.txt -Encoding utf8
+          } finally { Pop-Location }
+          [IO.Compression.ZipFile]::CreateFromDirectory($out, (Join-Path $PWD $zip))
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "SHA256 $zip : $((Get-FileHash $zip).Hash)" >> $env:GITHUB_STEP_SUMMARY
+        id: pack
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.pack.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
