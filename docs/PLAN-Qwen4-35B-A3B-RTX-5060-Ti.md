@@ -4,7 +4,25 @@
 
 **Estado al 17 de diciembre de 2026** · Plan de trabajo. La investigación y la revisión del código están hechas. Faltan la compilación portable y las mediciones en el equipo objetivo. [Código de partida del fork, `0e66cadd`](https://github.com/damonwork/llama.cpp/tree/0e66caddc718cfabf35b7c04c4097a8cfa26eb4e). Mantener `master` como referencia y trabajar en `moe-blackwell`.
 
-**Guía de lectura** · [Descarga](#1-modelo-exacto-y-descarga) · [Memoria](#2-cómo-repartir-la-memoria) · [Arquitectura](#3-cómo-ejecuta-qwen4-un-token) · [Strata](#4-qué-aprender-de-strata) · [Resultados publicados](#5-qué-funcionó-en-otros-equipos) · [Pruebas y calidad](#8-medición-y-control-de-calidad)
+**Guía de lectura** · [Metas](#meta-de-rendimiento) · [Progreso](#registro-de-progreso) · [Cálculos](#10-cálculos-de-ancho-de-banda) · [Descarga](#1-modelo-exacto-y-descarga) · [Memoria](#2-cómo-repartir-la-memoria) · [Arquitectura](#3-cómo-ejecuta-qwen4-un-token) · [Strata](#4-qué-aprender-de-strata) · [Resultados publicados](#5-qué-funcionó-en-otros-equipos) · [Pruebas y calidad](#8-medición-y-control-de-calidad)
+
+## Meta de rendimiento
+
+**Objetivo inicial del proyecto · 4.000 tokens/s de entrada y 180 tokens/s de salida.** Se medirán por separado con un solo usuario, texto, Windows 11 x64, RTX 5060 Ti de 16 GB, 32 GB de RAM y Core i9 de 12.ª generación. A 4.000 tokens/s, evaluar 4.096 tokens nuevos lleva unos 1,02 s. A 180 tokens/s, generar 256 tokens lleva unos 1,42 s. Son tiempos de cada fase y excluyen el arranque del servidor.
+
+> **Estado · Sin mediciones locales.** Estas metas orientan el desarrollo. La primera entrega debe permitir medir el equipo y repetir las pruebas. Tras medir, se revisarán las expectativas sin borrar la meta original ni los resultados anteriores.
+
+| Etapa | Entrada (tokens/s) | Salida (tokens/s) | Qué se pretende averiguar |
+|---|---:|---:|---|
+| V0.1 · Referencia sin parches | 500–900 | 35–50 | Cuánto rinde el ZIP con distribución estática, sin predicción de tokens. |
+| V0.2 · Ajuste del servidor | 900–1.500 | 60–90 | Qué aportan caché, hilos, reparto de fallos, lotes y MTP. |
+| V0.3–V0.5 · Cambios en el motor | 2.000–3.500 | 100–150 | Cuánto mejoran los cambios aislados tras optimizar la configuración. |
+| **Meta ideal** | **4.000–5.000** | **150–200** | Sostener **4.000 y 180** en el mismo perfil y luego intentar superar 200 de salida. |
+| Investigación opcional | Más de 5.000 | 200–300 | Explorar por separado la entrada por lotes grandes y la generación especulativa con DFlash2 u otra técnica compatible. |
+
+Los intervalos son hipótesis de trabajo. El extremo alto de una fila no es un máximo físico. La fase experimental depende de que el motor pueda verificar las propuestas con el modelo principal. DFlash2 solo se evaluará para generación. Un pico en código repetitivo se registra aparte de la conversación y de la lectura de documentos.
+
+**Condición de calidad.** Conservar los dos GGUF UD-Q4_K_XL de la sección 1, KV FP16, los ocho expertos enrutados y el compartido de cada capa, la plantilla y el razonamiento. Rechazar una mejora que recorte la respuesta, omita trabajo del modelo o introduzca una regresión reproducible. [Cómo medir el avance](#registro-de-progreso) · [Cómo se calcularon los límites](#10-cálculos-de-ancho-de-banda).
 
 ## Primera entrega y criterio de éxito
 
@@ -94,11 +112,13 @@ Estas mediciones orientan el orden de las pruebas. **Ninguna se hizo en el equip
 | Fuente y condiciones | Resultado publicado | Decisión para este fork |
 |---|---|---|
 | [Weights & Wonders, secciones 3, 5 y 13](https://weightsandwonders.com/static/files/gpu-tier-list-qwen-4-35b-test-sheet.pdf). Misma GPU, 32 GB, mismos prefijos SHA-256, i7-13700K, PCIe 5.0 x8, Linux, llama.cpp b13098. | Con 9.216 MiB de caché, reparto CPU 0,5, MTP 2, KV Q8 y ventana de 131.072, midieron 82,2 tokens/s de salida en su prueba corta y 774 de entrada con 10.000 tokens. Tras procesar 126.658 tokens, la salida bajó a 45,5 tokens/s. | Probar ese reparto y distinguir ventana reservada de contexto ocupado. Es una referencia externa con KV cuantizada. El perfil principal conserva FP16. |
-| [FREES, Windows 11 y RTX 5060 Ti](https://frees.jp/2026/12/06/qwen4-35b-a3b-llama-cpp-windows/). Mismo UD-Q4_K_XL, Ryzen 9 9900X, 64 GB, b12977, con proyector de visión. | Sin MTP, registró 32–41 tokens/s con 4.096 MiB, 40–50 con 8.192 y 14–17 con 10.240. Este último ocupó 15,9 GB de VRAM. | Probar 8.192 MiB antes de subir. Reducir caché en cuanto aparezca presión de memoria y medir el efecto real. |
+| [FREES, Windows 11 y RTX 5060 Ti](https://frees.jp/2026/12/06/qwen4-35b-a3b-llama-cpp-windows/). Mismo UD-Q4_K_XL, Ryzen 9 9900X, 64 GB, b12977, con proyector de visión. | Sin MTP, registró 32–41 tokens/s con 4.096 MiB, 40–50 con 8.192 y 14–17 con 10.240. Este último ocupó 15,9 GB de VRAM. Con MTP 2 y 8.192 MiB, las tareas de texto dieron 53,8–66,8 tokens/s. | Probar 8.192 MiB antes de subir. Reducir caché en cuanto aparezca presión de memoria y medir el efecto real. |
 | [Discusión de llama.cpp 34502](https://github.com/ggml-org/llama.cpp/discussions/34502). Misma GPU, 31 GiB de RAM, PCIe 4.0 x8, Linux, Ryzen 5700X y otra cuantización, UD-IQ4_XS. | Con memoria fijada y caché dentro del grafo CUDA, delegar el 0 % de los fallos a CPU superó al 95 %. | Comparar carga y reparto en conjunto. Un porcentaje alto de CPU puede empeorar el resultado. |
 | [Guía de Unsloth](https://unsloth.ai/docs/models/qwen4) y [ficha de Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B). | La cabeza MTP ya está en el GGUF. La mejora varía con la tarea y la profundidad. Algunas pruebas publicadas desactivan el razonamiento. | Medir MTP apagado, 1 y 2 con razonamiento fijo. Evaluar prosa y código por separado. |
 
-**Comparación con Strata.** [FREES también probó Strata](https://frees.jp/2026/12/06/qwen4-35b-a3b-strata-windows/) con 64 GB. En la hoja de Weights & Wonders la otra medición de la 5060 Ti corresponde a Basalt con NVFP4. Ninguna aporta una comparación controlada de Strata y este fork en el i9. Si se hace esa comparación, comprobar hashes, expertos completos, ausencia de omisiones aproximadas, KV, razonamiento, plantilla, entrada, longitud de salida y especulación equivalentes. Si difieren, etiquetar los resultados como orientativos. Mantener Strata fuera de los requisitos del ZIP.
+**Comparación con Strata.** [FREES también probó Strata](https://frees.jp/2026/12/06/qwen4-35b-a3b-strata-windows/) con 64 GB. Obtuvo 120,7–149,4 tokens/s en tareas de texto con KV INT8 y MTP 3. En la hoja de Weights & Wonders la otra medición de la 5060 Ti corresponde a Basalt con NVFP4. Ninguna aporta una comparación controlada de Strata y este fork en el i9. Si se hace esa comparación, comprobar hashes, expertos completos, ausencia de omisiones aproximadas, KV, razonamiento, plantilla, entrada, longitud de salida y especulación equivalentes. Si difieren, etiquetar los resultados como orientativos. Mantener Strata fuera de los requisitos del ZIP.
+
+**Referencia del proyecto.** En [la demostración de Nichonauta a partir de 9:16](https://www.youtube.com/watch?v=NPX5-I-uGAA&t=556s), el autor informa de 4.109 tokens/s de entrada al procesar un libro y de más de 200 tokens/s de salida al generar código. Utiliza una RTX 3060, una variante personalizada de cuatro bits, Strata modificado y DFlash2. [A partir de 9:54](https://www.youtube.com/watch?v=NPX5-I-uGAA&t=594s) explica que el filtro de repetición cortó la respuesta. Las cifras motivan las metas del proyecto. Son tareas diferentes y la respuesta incompleta quedaría descartada en nuestro control de calidad.
 
 ## 6. V0.1 · ZIP portable de referencia
 
@@ -189,6 +209,29 @@ Guardar `resultados/<fecha>-<sha>/` con `equipo.json`, `configuracion.json`, `me
 | Mejor ajuste manual | Pendiente | — | — | — | — | — | — | Medir |
 | Parche aislado | Pendiente | — | — | — | — | — | — | Comparar |
 
+### Registro de progreso
+
+**Protocolo inicial P1.** Usar el servidor ya cargado, una sesión, contexto de 8.192 y textos públicos fijos. Congelar textos, hashes y parámetros de muestreo al medir V0.1. Si se cambia la prueba, versionar el protocolo y repetir la referencia. Conservar tanto el resultado de V0.1 como el de la última versión estable.
+
+| Indicador | Prueba comparable | Cuándo marcarlo como alcanzado |
+|---|---|---|
+| Entrada | Evaluar 4.096 tokens nuevos de un documento, incluida la plantilla, sin reutilizar prefijos. Verificar el recuento real del servidor. | Mediana de al menos 4.000 tokens/s de entrada. Registrar también tiempo hasta el primer token. |
+| Salida | Conversación en español con 512 tokens de entrada y objetivo de 256 de salida. Dividir los tokens finales, incluido el razonamiento, por el tiempo de generación con propuesta y verificación. Excluir borradores descartados. | Mediana de al menos 180 tokens/s de salida. Registrar longitud efectiva, tiempo hasta la primera respuesta visible y tareas completadas. |
+| Calidad y estabilidad | Repetir la batería de calidad de esta sección. Separar las pruebas de código y de contexto largo. Revisar latencia p95, paginación y errores. | Sin regresión detectada frente al mismo GGUF, sin cortes artificiales ni fallos y con 30 minutos de uso estable. |
+
+Realizar 20 o más repeticiones por prueba finalista. Contabilizar también fallos y truncamientos. Para declarar la **meta conjunta**, cumplir las tres filas con el mismo binario y perfil. Si se alcanza cada cifra con ajustes distintos, informar los dos resultados por separado. Un ajuste útil puede pasar a estable por el criterio de la sección 9 aunque aún quede lejos de la meta.
+
+| Versión y commit | Perfil / protocolo | Entrada mediana | Avance a 4.000 | Salida mediana | Avance a 180 | Calidad y estabilidad | Informe y decisión |
+|---|---|---:|---:|---:|---:|---|---|
+| V0.1 · Por compilar | Estático / P1 | — | — | — | — | Pendiente | Medir referencia |
+| V0.2 · Prevista | Mejor ajuste / P1 | — | — | — | — | Pendiente | Comparar con V0.1 |
+| V0.3 · Prevista | Reparto calibrado / P1 | — | — | — | — | Pendiente | Comparar con V0.2 |
+
+- Completar cada fila con fecha, SHA del binario, perfil y ruta al informe local. Añadir filas para nuevas versiones y ensayos descartados. El guion indica que falta medir.
+- **Avance por indicador** = 100 × mediana medida / objetivo original. Ejemplo ficticio, 2.000 de entrada y 90 de salida representan un 50 % en cada indicador. Mantener los porcentajes por separado, incluso si superan el 100 %.
+- **Mejora entre versiones** = 100 × (mediana nueva / mediana anterior − 1). Al pasar de 60 a 90 tokens/s la mejora sería del 50 %. Para medir el efecto de un parche usar los controles de perfil idéntico de esta sección.
+- **Revisión de metas.** Tras V0.1 y V0.2, anotar fecha, resultados, limitación observada, meta revisada y motivo. Conservar los objetivos originales como referencia histórica. Elegir la siguiente prueba según la fase que más tiempo añada al uso real.
+
 ## 9. V0.3 en adelante · Cambios de código condicionados a las mediciones
 
 - [ ] **V0.3 · Calibración del reparto.** Si el mejor porcentaje depende del equipo o del tipo de entrada, empezar con una prueba breve desde el lanzador. Guardar el resultado por modelo, GPU, enlace, hilos, carga y contexto. Si cambia durante las sesiones, instrumentar `src/llama-moe-cache.cpp` y la ruta CUDA. Medir tiempo efectivo de CPU, transferencias y esperas. Probar pequeños ajustes en ventanas con suficientes fallos, congelar al estabilizarse y permitir volver al reparto fijo. Evitar sincronizaciones por capa solo para medir.
@@ -197,3 +240,42 @@ Guardar `resultados/<fecha>-<sha>/` con `equipo.json`, `configuracion.json`, `me
 - [ ] **Cierre de cada versión.** Proponer como umbral inicial al menos un 5 % de mejora en la mediana de la métrica objetivo, superior al ruido de repetición, sin regresión de calidad, sin deterioro relevante del p95 y con 30 minutos de uso estable. Si la diferencia es pequeña, preferir el perfil con más memoria libre. Conservar el ZIP, SHA y perfil anterior para volver atrás sin redescargar los pesos.
 
 **Primera decisión práctica.** Entregar primero el ZIP de referencia y medir la caché existente. Si con los mismos pesos y ajustes ya se alcanza el rendimiento buscado, mantener el fork pequeño. Si Strata sigue siendo más rápido en condiciones equivalentes, identificar si la diferencia está en la lectura del prompt, el reparto de fallos, el acceso a PLE o la especulación antes de tocar los núcleos CUDA.
+
+## 10. Cálculos de ancho de banda
+
+Estos cálculos aíslan la capacidad de cada componente. El rendimiento del sistema depende de cuánto tráfico genera realmente cada fase y de qué trabajo pueden hacer en paralelo la GPU, el enlace y la CPU. Se usan GB y MB decimales para el ancho de banda y GiB y MiB binarios para el tamaño de la caché.
+
+| Componente | Máximo nominal | Cómo se obtiene |
+|---|---:|---|
+| GDDR7 de la RTX 5060 Ti | 448 GB/s | [28 Gbit/s por línea y bus de 128 bits](https://www.msi.com/Graphics-Card/GeForce-RTX-5060-Ti-16G-GAMING/Specification) → 28 × 128 / 8. |
+| RAM DDR4-3200 o DDR5-4800 | 51,2 o 76,8 GB/s | Dos canales de 64 bits, 3.200 o 4.800 MT/s × 16 bytes. [Core i9-12900K como ejemplo](https://www.intel.com/content/www/us/en/products/sku/134599/intel-core-i912900k-processor-30m-cache-up-to-5-20-ghz/specifications.html). Falta confirmar el i9 concreto, los canales y la velocidad real. |
+| PCIe 4.0 ×8 o 5.0 ×8 | 15,75 o 31,51 GB/s por sentido | [Tabla de PCI-SIG](https://pcisig.com/sites/default/files/files/PCI-SIG-Seamless_Transition_to_PCIe_5.0_in_System_Implementations_FINAL.pdf#page=6). La tarjeta usa ocho líneas. Verificar generación y ancho negociados bajo carga. |
+
+### Salida · Qué exige sostener 180 tokens/s
+
+El tiempo disponible es 1.000 / velocidad en milisegundos. El presupuesto máximo de tráfico por token final es el ancho de banda dividido por esa velocidad. Cada columna supone uso perfecto de ese recurso.
+
+| Salida (tokens/s) | Tiempo por token | Lectura de VRAM | RAM → GPU por PCIe 4.0 ×8 | RAM → GPU por PCIe 5.0 ×8 |
+|---:|---:|---:|---:|---:|
+| 100 | 10,00 ms | 4,48 GB | 157,5 MB | 315,1 MB |
+| **180** | **5,56 ms** | **2,49 GB** | **87,5 MB** | **175,1 MB** |
+| 200 | 5,00 ms | 2,24 GB | 78,8 MB | 157,6 MB |
+
+**Escenario ideal de VRAM.** Si una pasada ordinaria leyera de 2,0 a 2,4 GB por token desde la GPU, 448 / 2,4 a 448 / 2,0 daría **187–224 tokens/s**. Sostener 180 requeriría de 360 a 432 GB/s, del 80 al 96 % del máximo nominal. Es una hipótesis de tráfico pendiente de medir. Los 3B de parámetros activos por sí solos no fijan ese volumen porque varían las precisiones, la reutilización, la atención y el trabajo en CPU.
+
+**Cómo interpretar el límite.** Si se miden 120 MB transferidos por token final, PCIe 4.0 ×8 permitiría como máximo unos 131 tokens/s por ese enlace. Antes de intentar 180 habría que mover menos pesos, aumentar aciertos o repartir mejor los fallos con el i9. La especulación puede amortizar una lectura entre varios tokens aceptados, pero hay que contar también el tiempo de proponer, verificar y descartar. Medir siempre sobre los tokens finales.
+
+### Entrada · Cuándo serían posibles 4.000 tokens/s
+
+[Unsloth](https://unsloth.ai/docs/models/qwen4) estima 21,6 GB de pesos MoE. Para un lote físico de 4.096 tokens, el límite impuesto solo por las transferencias es **4.096 × ancho de banda PCIe (GB/s) / GB movidos por lote**. El cálculo supone que los expertos necesarios se transfieren una sola vez por lote y que este cabe en memoria.
+
+| Escenario hipotético | GB movidos por lote | Límite PCIe 4.0 ×8 | Límite PCIe 5.0 ×8 | Tráfico requerido para 4.000 tokens/s |
+|---|---:|---:|---:|---:|
+| Transferir los 21,6 GB en cada lote | 21,60 | 2.987 tokens/s | 5.975 tokens/s | 21,09 GB/s |
+| Reutilizar 9 GiB de expertos durante todo el lote | 11,94 | 5.405 tokens/s | 10.813 tokens/s | 11,66 GB/s |
+
+La segunda fila resta 9 × 1.073.741.824 bytes a los 21,6 GB y usa el resultado sin redondear. La [caché MoE de esta revisión](https://github.com/damonwork/llama.cpp/blob/0e66caddc718cfabf35b7c04c4097a8cfa26eb4e/docs/moe-cache.md) está orientada a lotes pequeños. Los lotes grandes suben los expertos que necesitan. **Reservar 9 GiB para generación no garantiza ese ahorro al procesar el prompt.** Confirmar la reutilización midiendo bytes reales. Un prompt de 4.096 tokens dividido en cuatro lotes físicos de 1.024 puede volver a transferir los mismos pesos cuatro veces.
+
+- [ ] Tras la matriz de la sección 7, probar `-b 4096 -ub 4096` solo si queda margen para los búferes y se conserva la KV FP16. Registrar el tamaño físico real. Volver al último valor estable si aparece presión de memoria.
+- [ ] Medir el tráfico de expertos y el ancho de banda efectivo en una ejecución de diagnóstico. Si faltan contadores, dejar el cálculo como estimación. Repetir sin trazas para registrar la velocidad.
+- [ ] Recalcular los límites con el tráfico observado y contrastarlos con el tiempo total. Si el enlace tiene margen, investigar cálculo, esperas entre CPU y GPU, acceso a PLE y búferes antes de ampliar la caché.
