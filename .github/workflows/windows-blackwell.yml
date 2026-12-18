@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/windows-blackwell.yml
       - .github/actions/windows-setup-cuda/**
+      - .github/scripts/windows-blackwell/**
       - scripts/windows-blackwell/**
       - scripts/ui-assets.cmake
       - CMakeLists.txt
@@ -19,6 +20,7 @@ on:
       - vendor/**
   workflow_dispatch:
 
+cache-mode: write
 permissions:
   contents: read
 
@@ -32,93 +34,101 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: ui/apps/chat/package-lock.json
+
+      - name: Build the embedded chat from this commit
+        working-directory: ui/apps/chat
+        shell: pwsh
+        env:
+          VITE_PUBLIC_HUGGING_FACE: 'false'
+          LLAMA_BUILD_NUMBER: ${{ github.run_number }}
+          LLAMA_UI_VERSION: ${{ github.sha }}
+        run: |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          "BUILD_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          if ((npm --version) -ne '11.21.3') {
+            npm install --global npm@11.21.3 --ignore-scripts --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw 'npm setup failed' }
+          }
+          if ((npm --version) -ne '11.21.3') { throw 'Unexpected npm version' }
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+          npm run build
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path 'dist/index.html')) { throw 'Chat build failed' }
+          "UI_SECONDS=$([int]$timer.Elapsed.TotalSeconds)" >> $env:GITHUB_ENV
+          git diff --exit-code -- package.json package-lock.json
+
+      - name: Prepare CPU fixture and check Windows PowerShell 5.1 syntax
+        shell: powershell
+        run: |
+          $errors = $null
+          $path = (Resolve-Path 'scripts/windows-blackwell/Qwen.ps1').Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$errors)
+          if ($errors) { throw ($errors | Out-String) }
+          $fixture = Join-Path $env:RUNNER_TEMP 'stories260K.gguf'
+          curl.exe -fsSL --retry 3 --max-time 90 -o $fixture 'https://huggingface.co/ggml-org/models-moved/resolve/main/tinyllamas/stories260K.gguf'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $fixture).Hash -ne '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d') {
+            throw 'Invalid CPU test model'
+          }
+
       - name: Install CUDA for x64
         uses: ./.github/actions/windows-setup-cuda
         with:
           cuda_version: '13.5'
           cuda_arch: x64
-      - name: Compile server, CLI and measurement tools
-        shell: cmd
-        run: |
-          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          where ninja >nul 2>&1 || choco install ninja -y
-          ninja --version || exit /b 1
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a-real ^
-            -DGGML_CPU=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=OFF ^
-            -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF ^
-            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF ^
-            -DLLAMA_BUILD_UI=ON -DLLAMA_UI_HUGGING_FACE=OFF -DLLAMA_OPENSSL=OFF ^
-            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
-          if errorlevel 1 exit /b 1
-          cmake --build build --parallel 3 --target ggml-cpu ggml-cuda llama-server llama-cli llama-bench llama-perplexity
-          if errorlevel 1 exit /b 1
-          echo VC_REDIST=%VCToolsRedistDir%>>"%GITHUB_ENV%"
-      - name: Package runtime libraries and test the extracted application
+
+      - name: Restore compiler cache
+        uses: ggml-org/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: win2022-x64-msvc-cuda13.5-120a-avx2-v1
+          max-size: 2G
+          job-summary: Compiler cache
+
+      - name: Build CUDA, CPU, server and tools
         shell: pwsh
+        env:
+          CCACHE_COMPILERCHECK: content
         run: |
-          $ErrorActionPreference = 'Stop'
-          $out = Join-Path $env:RUNNER_TEMP 'llama portable'
-          New-Item -ItemType Directory -Path $out | Out-Null
-          $apps = 'llama-server','llama-cli','llama-bench','llama-perplexity'
-          foreach ($app in $apps) { Copy-Item "build/bin/$app.exe" $out }
-          Copy-Item build/bin/*.dll $out
-          Copy-Item LICENSE $out
-          if (Test-Path licenses) { Copy-Item licenses $out -Recurse }
-          Copy-Item scripts/windows-blackwell/* $out -Recurse
-          if (!(Test-Path 'build/ui/apps/chat/dist/index.html') -and !(Test-Path 'ui/apps/chat/dist/index.html')) {
-            throw 'The embedded chat UI is missing'
-          }
-          foreach ($name in 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll') {
-            $dll = Get-ChildItem $env:CUDA_PATH -File -Filter $name -Recurse |
-              Where-Object { $_.DirectoryName -notmatch 'arm64' } | Select-Object -First 1
-            if (!$dll) { throw "Missing CUDA runtime: $name" }
-            Copy-Item $dll.FullName $out
-          }
-          foreach ($group in 'CRT','OpenMP') {
-            Copy-Item (Join-Path $env:VC_REDIST "x64\Microsoft.VC*.$group\*.dll") $out
-          }
-          $licenseDir = Join-Path $out 'Licencias-CUDA'
-          New-Item -ItemType Directory -Path $licenseDir | Out-Null
-          Get-ChildItem $env:CUDA_PATH -Recurse -File -Filter 'LICENSE*' |
-            ForEach-Object { Copy-Item $_.FullName (Join-Path $licenseDir ($_.Directory.Name + '-' + $_.Name)) }
-          foreach ($file in 'ggml-cuda.dll','ggml-cpu.dll','Iniciar.cmd','Probar.cmd','Diagnostico.cmd','Qwen.ps1') {
-            if (!(Test-Path "$out/$file")) { throw "Missing file: $file" }
-          }
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile("$out/Qwen.ps1",[ref]$null,[ref]$errors)
-          if ($errors) { throw ($errors | Out-String) }
-          $stamp = $env:GITHUB_SHA.Substring(0,10)
-          $zip = "llama-win-x64-rtx5060ti-$stamp.zip"
-          @("commit=$env:GITHUB_SHA", "run=$env:GITHUB_RUN_ID", "cuda=13.5", "runner=$env:ImageVersion") +
-            (Get-Content build/CMakeCache.txt | Where-Object { $_ -match '^(CMAKE_CUDA_ARCHITECTURES|GGML_|LLAMA_).+:(BOOL|STRING)=' }) |
-            Set-Content "$out/build.txt" -Encoding utf8
-          Push-Location $out
-          try {
-            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-            foreach ($app in $apps) {
-              $help = & ".\$app.exe" --help 2>&1 | Out-String
-              if ($LASTEXITCODE -ne 0) { throw "$app help failed: $help" }
-              if ($app -eq 'llama-server') {
-                foreach ($flag in '--load-mode','--moe-cache-fit','--moe-cache-mib','--lazy-mode','--cpu-moe','--spec-type') {
-                  if (!$help.Contains($flag)) { throw "Missing $flag" }
-                }
-              }
-            }
-            Get-ChildItem -File -Recurse | Where-Object Name -ne 'SHA256SUMS.txt' | Get-FileHash -Algorithm SHA256 |
-              ForEach-Object { "$($_.Hash)  $([IO.Path]::GetRelativePath($out, $_.Path))" } |
-              Set-Content SHA256SUMS.txt -Encoding utf8
-          } finally { Pop-Location }
-          [IO.Compression.ZipFile]::CreateFromDirectory($out, (Join-Path $PWD $zip))
-          "zip=$zip" >> $env:GITHUB_OUTPUT
-          "SHA256 $zip : $((Get-FileHash $zip).Hash)" >> $env:GITHUB_STEP_SUMMARY
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          .\.github\scripts\windows-blackwell\build.cmd 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\compile.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+          "NATIVE_SECONDS=$([int]$timer.Elapsed.TotalSeconds)" >> $env:GITHUB_ENV
+
+      - name: Package the portable application
         id: pack
-      - uses: actions/upload-artifact@v7
+        shell: pwsh
+        run: ./.github/scripts/windows-blackwell/package.ps1
+
+      - name: Extract ZIP and test launchers, HTTP and CPU inference
+        id: smoke
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./.github/scripts/windows-blackwell/test-zip.ps1 -Zip '${{ steps.pack.outputs.zip }}'
+
+      - name: Upload verified ZIP
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ steps.pack.outputs.zip }}
           archive: false
           if-no-files-found: error
           retention-days: 30
+
+      - name: Write build report
+        if: always()
+        shell: pwsh
+        env:
+          SMOKE_RESULT: ${{ steps.smoke.outcome }}
+          UPLOAD_RESULT: ${{ steps.upload.outcome }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: ./.github/scripts/windows-blackwell/summary.ps1
